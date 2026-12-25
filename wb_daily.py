@@ -73,6 +73,18 @@ def is_gateway_error(status, resp):
         return True
     return False
 
+def confirm_token_dead(token):
+    """401 时二次确认：用另一个业务接口验证。
+    网关/WAF 抖动通常只影响单个请求；若第二个接口同样是 401（无论 HTML 还是 JSON），
+    说明令牌确实被服务端作废，应报「登录态失效」。返回 True 表示确认失效。"""
+    try:
+        sc, s = api(CHECKIN_HOST + "/console/accounts", token)
+    except Exception:
+        return False
+    if sc == 401:
+        return True
+    return False
+
 def api_status_retry(url, token, tries=4):
     """带状态码重试：网关/WAF 临时错误指数退避（可区分令牌过期）。"""
     last = (0, {})
@@ -80,8 +92,13 @@ def api_status_retry(url, token, tries=4):
         sc, s = api(url, token, body={})
         if sc == 200:
             return sc, s
-        if sc == 401 and not is_gateway_error(sc, s):
-            return sc, s  # 真·令牌过期（API 返回 JSON 401)
+        if sc == 401:
+            # 401 先二次确认：确认失效就不再重试，把结果标成 JSON 401，
+            # 让调用方走「登录态失效」分支而不是误导性的「2 小时后再试」。
+            if confirm_token_dead(token):
+                return 401, {"error": "invalid_token", "data": {"msg": "登录态已失效"}, "_confirmed_dead": True}
+            if not is_gateway_error(sc, s):
+                return sc, s
         last = (sc, s)
         import time
         time.sleep(3 * (i + 1))
@@ -193,7 +210,10 @@ def run_account(acc):
         out["phone"] = prof.get("phone")
     sc, s = api_status_retry(CHECKIN_HOST + "/billing/meter/checkin-activity-status", token)
     if sc != 200 or not isinstance(s.get("data"), dict):
-        if sc == 401 and not is_gateway_error(sc, s):
+        # 二次确认过（第二个接口同样 401）→ 令牌确实被作废，不再建议稍后重试
+        if s.get("_confirmed_dead"):
+            out["msg"] = "登录态已失效(HTTP 401)，需重新登录该账号"
+        elif sc == 401 and not is_gateway_error(sc, s):
             out["msg"] = "令牌无效或已过期(HTTP 401)，需重新提取登录态"
         elif is_gateway_error(sc, s):
             out["msg"] = "网关临时错误(HTTP %s)，已重试仍失败，建议 2 小时后重跑" % sc
