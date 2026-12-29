@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """WorkBuddy 每日签到 + 派猫猫旅行（自包含精简版，标准库实现）。
 用法: python wb_daily.py <tokens.json>
-tokens.json: [{"uid":"...","accessToken":"..."}, ...]
+tokens.json: [{"uid":"...","accessToken":"...","refreshToken":"..."}, ...]
 输出: JSON 数组，每账号一条 {uid, status, action, points, balance, streak, travel, msg}
+refreshToken 可选：填写时 401 确认失效会自动续期一次（刷新结果不写回，避免与本地网关互抢）。
 """
 import json, os, sys, urllib.request, urllib.error, random, datetime, base64
 
 CHECKIN_HOST = "https://www.codebuddy.cn"
 TRAVEL_HOST = "https://www.workbuddy.cn"
+# OIDC 刷新端点（与客户端插件同源）。RT 可重复使用：刷新不会吊销旧 accessToken，
+# 也不会让网关手里的旧 RT 失效 —— 实测见 2026-12-29 验证记录。
+REFRESH_URL = "https://copilot.tencent.com/v2/plugin/auth/token/refresh"
 # 飞书群机器人 webhook 从环境变量 / GitHub Secret 读取，避免仓库公开后泄露
 FEISHU_WEBHOOK = os.environ.get("FEISHU_WEBHOOK", "").strip()
 
@@ -84,6 +88,35 @@ def confirm_token_dead(token):
     if sc == 401:
         return True
     return False
+
+def refresh_access_token(rt):
+    """用 refreshToken 换新 accessToken。返回 (token, 说明)；失败返回 (None, 原因)。
+
+    实测（2026-12-29）：同一个 RT 可连续调用，旧的不会立刻作废，
+    且刷新后旧 accessToken 仍在有效期内。因此「现刷现用、不写回」是安全的。
+    """
+    if not rt:
+        return None, "无 refreshToken"
+    req = urllib.request.Request(
+        REFRESH_URL, data=b"{}", method="POST",
+        headers={"X-Refresh-Token": rt, "X-Auth-Refresh-Source": "plugin",
+                 "Content-Type": "application/json", "User-Agent": "Mozilla/5.0 WorkBuddy"})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            j = json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            b = json.loads(e.read().decode("utf-8", "replace"))
+            return None, "HTTP %s %s" % (e.code, str(b.get("error") or b.get("msg") or "")[:80])
+        except Exception:
+            return None, "HTTP %s" % e.code
+    except Exception as e:
+        return None, str(e)[:80]
+    d = j.get("data") or {}
+    tok = d.get("accessToken")
+    if not tok:
+        return None, "响应无 accessToken code=%s %s" % (j.get("code"), str(j.get("msg"))[:60])
+    return tok, "ok"
 
 def api_status_retry(url, token, tries=4):
     """带状态码重试：网关/WAF 临时错误指数退避（可区分令牌过期）。"""
@@ -195,6 +228,7 @@ def fetch_profile(token, uid):
 
 def run_account(acc):
     uid, token = acc.get("uid", "?"), acc.get("accessToken", "")
+    rt = acc.get("refreshToken", "")
     out = {"uid": uid, "status": "error", "msg": ""}
     out["token"] = token_info(token)
     if not token:
@@ -209,10 +243,23 @@ def run_account(acc):
         out["nickname"] = prof.get("nickname")
         out["phone"] = prof.get("phone")
     sc, s = api_status_retry(CHECKIN_HOST + "/billing/meter/checkin-activity-status", token)
+    # 401 二次确认失效后，若有 refreshToken 就自动续期一次再重试
+    # （客户端顶号导致 accessToken 被作废时，这是唯一的自动恢复手段）
+    if sc != 200 and s.get("_confirmed_dead") and rt:
+        new_token, note = refresh_access_token(rt)
+        if new_token:
+            out["refreshed"] = True
+            token = new_token
+            out["token"] = token_info(token)
+            sc, s = api_status_retry(CHECKIN_HOST + "/billing/meter/checkin-activity-status", token)
+        else:
+            out["refresh_note"] = note
     if sc != 200 or not isinstance(s.get("data"), dict):
         # 二次确认过（第二个接口同样 401）→ 令牌确实被作废，不再建议稍后重试
         if s.get("_confirmed_dead"):
             out["msg"] = "登录态已失效(HTTP 401)，需重新登录该账号"
+            if rt:
+                out["msg"] += "（refreshToken 续期也失败：%s）" % out.get("refresh_note", "未知")
         elif sc == 401 and not is_gateway_error(sc, s):
             out["msg"] = "令牌无效或已过期(HTTP 401)，需重新提取登录态"
         elif is_gateway_error(sc, s):
